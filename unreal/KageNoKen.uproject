@@ -1,0 +1,8 @@
+{
+	"FileVersion": 3,
+	"EngineAssociation": "",
+	"Category": "Games",
+	"Description": "Kage no Ken - Lâmina das Sombras",
+	"Modules": [{ "Name": "KageNoKen", "Type": "Runtime", "LoadingPhase": "Default" }],
+	"TargetPlatforms": ["Android"]
+}

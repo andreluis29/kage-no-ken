@@ -1,0 +1,87 @@
+name: Verificar Unreal para Android
+
+on:
+  push:
+    branches-ignore: [main]
+    paths: ['.github/workflows/unreal-check.yml', 'unreal/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: unreal-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  regras:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Comparar regras em C++ com o jogo original
+        run: unreal/Tests/run.sh
+
+  imagem:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      IMAGE: ghcr.io/epicgames/unreal-engine
+      TOKEN: ${{ secrets.EPIC_GHCR_TOKEN }}
+    steps:
+      - name: Entrar no registro da Epic
+        id: login
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::notice::Falta o segredo EPIC_GHCR_TOKEN; a imagem da Unreal não foi verificada."
+            exit 0
+          fi
+          printf '%s' "$TOKEN" | docker login ghcr.io -u "$GITHUB_REPOSITORY_OWNER" --password-stdin
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+
+      - name: Escolher a versão e medir o tamanho
+        if: steps.login.outputs.ok
+        id: tag
+        run: |
+          set -euo pipefail
+          BEARER=$(curl -fsS -u "$GITHUB_REPOSITORY_OWNER:$TOKEN" \
+            "https://ghcr.io/token?service=ghcr.io&scope=repository:epicgames/unreal-engine:pull" | jq -r .token)
+          echo "::add-mask::$BEARER"
+          URL="https://ghcr.io/v2/epicgames/unreal-engine/tags/list?n=1000"
+          : > tags.txt
+          while [ -n "$URL" ]; do
+            curl -fsS -D headers.txt -H "Authorization: Bearer $BEARER" "$URL" | jq -r '.tags[]' >> tags.txt
+            NEXT=$(grep -i '^link:' headers.txt | sed -n 's/.*<\([^>]*\)>.*/\1/p' || true)
+            URL=${NEXT:+https://ghcr.io$NEXT}
+          done
+          TAG=$(grep -E '^dev-slim-[0-9]+\.[0-9]+(\.[0-9]+)?$' tags.txt | sort -V | tail -1)
+          echo "Versão mais nova: $TAG"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          docker manifest inspect -v "$IMAGE:$TAG" | jq '[.. | .layers? // empty | .[].size] | add / 1e9 | "Download: \(.) GB"'
+
+      - name: Liberar espaço
+        if: steps.login.outputs.ok
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache /usr/share/swift
+          docker system prune -af > /dev/null
+          df -h
+
+      - name: Baixar a imagem
+        if: steps.login.outputs.ok
+        run: |
+          docker pull -q "$IMAGE:${{ steps.tag.outputs.tag }}"
+          df -h /
+
+      - name: Procurar o suporte a Android
+        if: steps.login.outputs.ok
+        run: |
+          docker run --rm -i "$IMAGE:${{ steps.tag.outputs.tag }}" bash -s <<'SCRIPT'
+          cd /home/ue4/UnrealEngine 2>/dev/null || cd "$(dirname "$(find / -type d -path '*/Engine/Build' -print -quit 2>/dev/null)")/.."
+          pwd
+          cat Engine/Build/Build.version
+          echo "--- plataformas instaladas"
+          grep -n 'InstalledPlatformConfigurations' Engine/Config/BaseEngine.ini | grep -o 'PlatformName="[^"]*", Configuration="[^"]*"' | sort | uniq -c
+          echo "--- arquivos de Android"
+          ls -d Engine/Binaries/Android Engine/Intermediate/Build/Android Engine/Build/Android 2>&1
+          find Engine -type d -name Android -not -path '*/ThirdParty/*' | head -40
+          find Engine/Binaries -iname '*Android*' | head -40
+          SCRIPT
